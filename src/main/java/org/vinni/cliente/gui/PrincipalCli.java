@@ -1,21 +1,35 @@
 package org.vinni.cliente.gui;
 
 import javax.swing.*;
+import java.awt.event.WindowAdapter;
+import java.awt.event.WindowEvent;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.PrintWriter;
+import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.util.UUID;
 
 /**
  * Author: JUAN DAVID ROZO FERNANDEZ y HAROLD NICOLAS NEISA CHAVARRO
  */
 public class PrincipalCli extends javax.swing.JFrame {
 
-    private final int PORT = 12345;
+    private static final String HOST_BALANCEADOR = "localhost";
+    private static final int PORT_BALANCEADOR = 9090;
+    private static final int CONNECT_TIMEOUT_MS = 3000;
+    private static final int RETRY_DELAY_MS = 2000;
+    private static final int MAX_RETRIES = 5;
+
     private Socket socket;
     private PrintWriter out;
     private BufferedReader in;
+    private volatile boolean conectado = false;
+    private volatile boolean conectando = false;
+    private volatile boolean stopRequested = false;
+    private Thread hiloReintentos;
+    private final String clientToken;
 
     private static int contadorClientes = 0;
     private int miNumero;
@@ -24,7 +38,16 @@ public class PrincipalCli extends javax.swing.JFrame {
     public PrincipalCli() {
         contadorClientes++;
         miNumero = contadorClientes;
+        clientToken = UUID.randomUUID().toString();
         initComponents();
+        addWindowListener(new WindowAdapter() {
+            @Override
+            public void windowClosing(WindowEvent e) {
+                stopRequested = true;
+                cerrarConexion();
+            }
+        });
+        iniciarAutoConexion();
     }
 
     @SuppressWarnings("unchecked")
@@ -106,7 +129,12 @@ public class PrincipalCli extends javax.swing.JFrame {
 
         mensajesTxt.setColumns(20);
         mensajesTxt.setRows(5);
-        mensajesTxt.setEnabled(false);
+        mensajesTxt.setEditable(false);
+        mensajesTxt.setBackground(java.awt.Color.WHITE);
+        mensajesTxt.setForeground(java.awt.Color.BLACK);
+        mensajesTxt.setCaretColor(java.awt.Color.BLACK);
+        mensajesTxt.setSelectionColor(new java.awt.Color(210, 210, 210));
+        mensajesTxt.setDisabledTextColor(java.awt.Color.BLACK);
         jScrollPane1.setViewportView(mensajesTxt);
         getContentPane().add(jScrollPane1);
         jScrollPane1.setBounds(20, 195, 420, 140);
@@ -116,7 +144,7 @@ public class PrincipalCli extends javax.swing.JFrame {
     }
 
     private void bConectarActionPerformed(java.awt.event.ActionEvent evt) {
-        conectar();
+        iniciarAutoConexion();
     }
 
     private void btEnviarActionPerformed(java.awt.event.ActionEvent evt) {
@@ -152,35 +180,163 @@ public class PrincipalCli extends javax.swing.JFrame {
     private javax.swing.JComboBox<String> comboDestinatario;
 
     private void conectar() {
-        try {
-            if (socket == null || socket.isClosed()) {
-                socket = new Socket("localhost", PORT);
-                out = new PrintWriter(socket.getOutputStream(), true);
-                in = new BufferedReader(new InputStreamReader(socket.getInputStream()));
+        iniciarAutoConexion();
+    }
 
-                btEnviar.setEnabled(true);
-                comboDestinatario.setEnabled(true);
-                bConectar.setEnabled(false);
-                mensajesTxt.append("Conectado al servidor.\n");
+    private synchronized void iniciarAutoConexion() {
+        if (stopRequested || conectado || conectando) {
+            return;
+        }
 
-                new Thread(new Runnable() {
-                    public void run() {
+        conectando = true;
+        actualizarEstadoConexion();
+
+        hiloReintentos = new Thread(new Runnable() {
+            public void run() {
+                int intento = 0;
+                while (!stopRequested && !conectado && intento < MAX_RETRIES) {
+                    intento++;
+                    appendMensaje("Intento de conexion #" + intento + " de " + MAX_RETRIES + "...\n");
+
+                    Socket nuevoSocket = new Socket();
+                    try {
+                        InetSocketAddress destinoWorker = solicitarRedireccionAlBalanceador();
+                        nuevoSocket.connect(destinoWorker, CONNECT_TIMEOUT_MS);
+                        synchronized (PrincipalCli.this) {
+                            socket = nuevoSocket;
+                            out = new PrintWriter(socket.getOutputStream(), true);
+                            in = new BufferedReader(new InputStreamReader(socket.getInputStream()));
+                            out.println("CLIENT:HELLO:" + clientToken + ":" + (miIdServidor > 0 ? miIdServidor : 0));
+                            conectado = true;
+                            conectando = false;
+                        }
+
+                        appendMensaje("Conectado al servidor.\n");
+                        actualizarEstadoConexion();
+                        iniciarEscuchaServidor();
+                        return;
+                    } catch (IOException ex) {
                         try {
-                            String fromServer;
-                            while ((fromServer = in.readLine()) != null) {
-                                procesarMensajeServidor(fromServer);
-                            }
-                        } catch (IOException ex) {
-                            mensajesTxt.append("Conexión con el servidor perdida.\n");
+                            nuevoSocket.close();
+                        } catch (IOException ignored) {
+                        }
+                        if (intento < MAX_RETRIES) {
+                            appendMensaje("No se pudo conectar. Reintentando en " + (RETRY_DELAY_MS / 1000) + "s...\n");
                         }
                     }
-                }).start();
+
+                    if (intento < MAX_RETRIES) {
+                        try {
+                            Thread.sleep(RETRY_DELAY_MS);
+                        } catch (InterruptedException ex) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
+                    }
+                }
+
+                if (!stopRequested && !conectado && intento >= MAX_RETRIES) {
+                    appendMensaje("No se logro conectar tras " + MAX_RETRIES + " intentos. Presiona CONECTAR para intentar de nuevo.\n");
+                }
+
+                synchronized (PrincipalCli.this) {
+                    conectando = false;
+                }
+                actualizarEstadoConexion();
             }
-        } catch (IOException e) {
-            JOptionPane.showMessageDialog(this,
-                    "No se pudo conectar al servidor.\nAsegúrate de que el servidor esté en ejecución.",
-                    "Error de conexión", JOptionPane.ERROR_MESSAGE);
+        }, "cli-reintentos-" + miNumero);
+        hiloReintentos.setDaemon(true);
+        hiloReintentos.start();
+    }
+
+    private InetSocketAddress solicitarRedireccionAlBalanceador() throws IOException {
+        try (Socket socketLb = new Socket()) {
+            socketLb.connect(new InetSocketAddress(HOST_BALANCEADOR, PORT_BALANCEADOR), CONNECT_TIMEOUT_MS);
+            BufferedReader inLb = new BufferedReader(new InputStreamReader(socketLb.getInputStream()));
+            PrintWriter outLb = new PrintWriter(socketLb.getOutputStream(), true);
+
+            outLb.println("CLIENT:HELLO:" + clientToken + ":" + (miIdServidor > 0 ? miIdServidor : 0));
+            String respuesta = inLb.readLine();
+
+            if (respuesta == null || !respuesta.startsWith("LB:REDIRECT:")) {
+                throw new IOException("Balanceador sin workers disponibles");
+            }
+
+            String[] partes = respuesta.split(":", 4);
+            if (partes.length < 4) {
+                throw new IOException("Respuesta invalida del balanceador");
+            }
+
+            String hostWorker = partes[2];
+            int portWorker;
+            try {
+                portWorker = Integer.parseInt(partes[3]);
+            } catch (NumberFormatException ex) {
+                throw new IOException("Puerto invalido entregado por balanceador");
+            }
+
+            appendMensaje("Balanceador asigno worker en " + hostWorker + ":" + portWorker + "\n");
+            return new InetSocketAddress(hostWorker, portWorker);
         }
+    }
+
+    private void iniciarEscuchaServidor() {
+        Thread escucha = new Thread(new Runnable() {
+            public void run() {
+                try {
+                    String fromServer;
+                    while (!stopRequested && (fromServer = in.readLine()) != null) {
+                        procesarMensajeServidor(fromServer);
+                    }
+                } catch (IOException ex) {
+                    if (!stopRequested) {
+                        appendMensaje("Conexion con el servidor perdida.\n");
+                    }
+                } finally {
+                    cerrarConexion();
+                    if (!stopRequested) {
+                        appendMensaje("Reintentando conexion automatica...\n");
+                        iniciarAutoConexion();
+                    }
+                }
+            }
+        }, "cli-escucha-" + miNumero);
+        escucha.setDaemon(true);
+        escucha.start();
+    }
+
+    private synchronized void cerrarConexion() {
+        conectado = false;
+
+        if (socket != null) {
+            try {
+                socket.close();
+            } catch (IOException ignored) {
+            }
+        }
+
+        socket = null;
+        out = null;
+        in = null;
+        actualizarEstadoConexion();
+    }
+
+    private void appendMensaje(String mensaje) {
+        SwingUtilities.invokeLater(new Runnable() {
+            public void run() {
+                mensajesTxt.append(mensaje);
+            }
+        });
+    }
+
+    private void actualizarEstadoConexion() {
+        SwingUtilities.invokeLater(new Runnable() {
+            public void run() {
+                btEnviar.setEnabled(conectado);
+                comboDestinatario.setEnabled(conectado);
+                bConectar.setEnabled(!conectado && !conectando);
+            }
+        });
     }
 
     /**
@@ -190,19 +346,37 @@ public class PrincipalCli extends javax.swing.JFrame {
         if (mensaje.startsWith("SERVER:ID:")) {
             // El servidor asigna mi ID
             miIdServidor = Integer.parseInt(mensaje.substring(10));
-            this.setTitle("Cliente #" + miNumero + " (ID Servidor: #" + miIdServidor + ")");
+            SwingUtilities.invokeLater(new Runnable() {
+                public void run() {
+                    setTitle("Cliente #" + miNumero + " (ID Servidor: #" + miIdServidor + ")");
+                }
+            });
+        } else if (mensaje.startsWith("SERVER:WELCOME:")) {
+            String[] partes = mensaje.split(":");
+            if (partes.length >= 4) {
+                miIdServidor = Integer.parseInt(partes[2]);
+                String estado = partes[3];
+                SwingUtilities.invokeLater(new Runnable() {
+                    public void run() {
+                        setTitle("Cliente #" + miNumero + " (ID Servidor: #" + miIdServidor + ")");
+                    }
+                });
+                if ("RECONNECT".equals(estado)) {
+                    appendMensaje("Reconectado con mi mismo ID de servidor (#" + miIdServidor + ").\n");
+                }
+            }
         } else if (mensaje.startsWith("SERVER:LIST:")) {
             // Actualiza la lista de clientes en el combo
             actualizarListaClientes(mensaje.substring(12));
         } else if (mensaje.startsWith("SERVER:MSG:")) {
             // Mensaje público
-            mensajesTxt.append(mensaje.substring(11) + "\n");
+            appendMensaje(mensaje.substring(11) + "\n");
         } else if (mensaje.startsWith("SERVER:PRIVATE:")) {
             // Mensaje privado
             String contenido = mensaje.substring(15);
-            mensajesTxt.append("[PRIVADO] " + contenido + "\n");
+            appendMensaje("[PRIVADO] " + contenido + "\n");
         } else {
-            mensajesTxt.append(mensaje + "\n");
+            appendMensaje(mensaje + "\n");
         }
     }
 
@@ -210,18 +384,22 @@ public class PrincipalCli extends javax.swing.JFrame {
      * Actualiza el combo con la lista de clientes conectados
      */
     private void actualizarListaClientes(String lista) {
-        comboDestinatario.removeAllItems();
-        comboDestinatario.addItem("Todos");
+        SwingUtilities.invokeLater(new Runnable() {
+            public void run() {
+                comboDestinatario.removeAllItems();
+                comboDestinatario.addItem("Todos");
 
-        if (!lista.isEmpty()) {
-            String[] ids = lista.split(",");
-            for (String id : ids) {
-                int clienteId = Integer.parseInt(id.trim());
-                if (clienteId != miIdServidor) {
-                    comboDestinatario.addItem("Cliente #" + clienteId);
+                if (!lista.isEmpty()) {
+                    String[] ids = lista.split(",");
+                    for (String id : ids) {
+                        int clienteId = Integer.parseInt(id.trim());
+                        if (clienteId != miIdServidor) {
+                            comboDestinatario.addItem("Cliente #" + clienteId);
+                        }
+                    }
                 }
             }
-        }
+        });
     }
 
     private void enviarMensaje() {
@@ -229,9 +407,14 @@ public class PrincipalCli extends javax.swing.JFrame {
             String mensaje = mensajeTxt.getText();
             String destino = (String) comboDestinatario.getSelectedItem();
 
+            if (destino == null) {
+                appendMensaje("No hay destinatario disponible en este momento.\n");
+                return;
+            }
+
             if (destino.equals("Todos")) {
                 out.println("TODOS:" + mensaje);
-                mensajesTxt.append("Yo (a todos): " + mensaje + "\n");
+                appendMensaje("Yo (a todos): " + mensaje + "\n");
             } else {
                 // Extrae el ID del texto "Cliente #X"
                 String idStr = destino.replace("Cliente #", "");

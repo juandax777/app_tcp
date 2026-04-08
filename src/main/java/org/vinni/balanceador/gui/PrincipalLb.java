@@ -21,7 +21,9 @@ public class PrincipalLb extends javax.swing.JFrame {
     private static final int PUERTO_BASE_WORKER = 9091;
     private static final int WORKERS_MINIMOS = 2;
     private static final int WORKERS_MAXIMOS = 6;
+    private static final int MAX_CLIENTES_POR_WORKER = 3;
     private static final int TIMEOUT_ACEPTAR_MS = 1000;
+    private static final long RESERVA_TTL_MS = 7000L;
 
     private volatile boolean activo = false;
     private ServerSocket serverSocket;
@@ -30,6 +32,7 @@ public class PrincipalLb extends javax.swing.JFrame {
 
     private final Map<Integer, WorkerSlot> workers = new HashMap<>();
     private final Map<String, Integer> tokenAWorker = new HashMap<>();
+    private final Map<String, ReservaCupo> reservasPorToken = new HashMap<>();
     private int nextWorkerId = 1;
 
     public PrincipalLb() {
@@ -142,6 +145,9 @@ public class PrincipalLb extends javax.swing.JFrame {
         synchronized (tokenAWorker) {
             tokenAWorker.clear();
         }
+        synchronized (workers) {
+            reservasPorToken.clear();
+        }
 
         log("Balanceador detenido.\n");
         actualizarEstadoBotones();
@@ -223,13 +229,26 @@ public class PrincipalLb extends javax.swing.JFrame {
 
     private WorkerSlot seleccionarWorker(String token) {
         synchronized (workers) {
+            liberarReservasExpiradas();
+
+            ReservaCupo reservaActual = reservasPorToken.get(token);
+            if (reservaActual != null) {
+                WorkerSlot reservado = workers.get(reservaActual.workerId);
+                if (estaWorkerDisponible(reservado)) {
+                    reservaActual.expiraEn = System.currentTimeMillis() + RESERVA_TTL_MS;
+                    return reservado;
+                }
+                reservasPorToken.remove(token);
+            }
+
             Integer idPreferido;
             synchronized (tokenAWorker) {
                 idPreferido = tokenAWorker.get(token);
             }
             if (idPreferido != null) {
                 WorkerSlot preferido = workers.get(idPreferido);
-                if (estaWorkerDisponible(preferido)) {
+                if (hayCupo(preferido)) {
+                    reservarCupo(token, preferido);
                     return preferido;
                 }
             }
@@ -237,17 +256,34 @@ public class PrincipalLb extends javax.swing.JFrame {
             WorkerSlot mejor = null;
             int cargaMin = Integer.MAX_VALUE;
             for (WorkerSlot slot : workers.values()) {
-                if (!estaWorkerDisponible(slot)) {
+                if (!hayCupo(slot)) {
                     continue;
                 }
-                int carga = slot.worker.getClientesActivos();
+                int carga = cargaEfectiva(slot);
                 if (carga < cargaMin) {
                     cargaMin = carga;
                     mejor = slot;
                 }
             }
 
+            if (mejor == null) {
+                if (todosLlenosPorCapacidadReal() && workers.size() < WORKERS_MAXIMOS) {
+                    int nuevoId = nextWorkerId++;
+                    crearWorker(nuevoId);
+                    mejor = workers.get(nuevoId);
+                    log("Capacidad completa detectada. Creado Servidor #" + nuevoId + " para nueva conexion.\n");
+                } else {
+                    // Aun existe cupo real, pero puede estar temporalmente reservado por otras redirecciones.
+                    return null;
+                }
+            }
+
             if (mejor != null) {
+                if (!hayCupo(mejor)) {
+                    // El worker nuevo puede tardar unos ms en quedar activo.
+                    return null;
+                }
+                reservarCupo(token, mejor);
                 synchronized (tokenAWorker) {
                     tokenAWorker.put(token, mejor.id);
                 }
@@ -259,6 +295,69 @@ public class PrincipalLb extends javax.swing.JFrame {
 
     private boolean estaWorkerDisponible(WorkerSlot slot) {
         return slot != null && slot.worker != null && slot.worker.isDisplayable() && slot.worker.estaActivo();
+    }
+
+    private boolean hayCupo(WorkerSlot slot) {
+        return estaWorkerDisponible(slot) && cargaEfectiva(slot) < MAX_CLIENTES_POR_WORKER;
+    }
+
+    private boolean hayCupoReal(WorkerSlot slot) {
+        return estaWorkerDisponible(slot) && slot.worker.getClientesActivos() < MAX_CLIENTES_POR_WORKER;
+    }
+
+    private boolean todosLlenosPorCapacidadReal() {
+        boolean hayActivos = false;
+        for (WorkerSlot slot : workers.values()) {
+            if (!estaWorkerDisponible(slot)) {
+                continue;
+            }
+            hayActivos = true;
+            if (hayCupoReal(slot)) {
+                return false;
+            }
+        }
+        return hayActivos;
+    }
+
+    private int cargaEfectiva(WorkerSlot slot) {
+        if (slot == null || slot.worker == null) {
+            return Integer.MAX_VALUE;
+        }
+        return slot.worker.getClientesActivos() + slot.reservasPendientes;
+    }
+
+    private void reservarCupo(String token, WorkerSlot destino) {
+        ReservaCupo existente = reservasPorToken.get(token);
+        if (existente != null) {
+            if (existente.workerId == destino.id) {
+                existente.expiraEn = System.currentTimeMillis() + RESERVA_TTL_MS;
+                return;
+            }
+            WorkerSlot anterior = workers.get(existente.workerId);
+            if (anterior != null && anterior.reservasPendientes > 0) {
+                anterior.reservasPendientes--;
+            }
+        }
+
+        destino.reservasPendientes++;
+        reservasPorToken.put(token, new ReservaCupo(destino.id, System.currentTimeMillis() + RESERVA_TTL_MS));
+    }
+
+    private void liberarReservasExpiradas() {
+        long ahora = System.currentTimeMillis();
+        reservasPorToken.entrySet().removeIf(entry -> {
+            ReservaCupo reserva = entry.getValue();
+            boolean expirada = reserva.expiraEn <= ahora;
+            WorkerSlot slot = workers.get(reserva.workerId);
+            boolean workerNoDisponible = !estaWorkerDisponible(slot);
+            if (expirada || workerNoDisponible) {
+                if (slot != null && slot.reservasPendientes > 0) {
+                    slot.reservasPendientes--;
+                }
+                return true;
+            }
+            return false;
+        });
     }
 
     private void supervisarWorkers() {
@@ -275,7 +374,6 @@ public class PrincipalLb extends javax.swing.JFrame {
         }
 
         asegurarMinimoWorkers();
-        autoEscalarPorCarga();
     }
 
     private void asegurarMinimoWorkers() {
@@ -286,33 +384,6 @@ public class PrincipalLb extends javax.swing.JFrame {
         }
     }
 
-    private void autoEscalarPorCarga() {
-        synchronized (workers) {
-            if (workers.size() >= WORKERS_MAXIMOS) {
-                return;
-            }
-
-            int totalClientes = 0;
-            int activos = 0;
-            for (WorkerSlot slot : workers.values()) {
-                if (estaWorkerDisponible(slot)) {
-                    activos++;
-                    totalClientes += slot.worker.getClientesActivos();
-                }
-            }
-
-            if (activos == 0) {
-                return;
-            }
-
-            int promedio = totalClientes / activos;
-            if (promedio >= 3) {
-                int nuevoId = nextWorkerId++;
-                crearWorker(nuevoId);
-                log("Autoescalado: creado Servidor #" + nuevoId + " por carga media " + promedio + "\n");
-            }
-        }
-    }
 
     private void reemplazarWorker(int id) {
         synchronized (workers) {
@@ -325,6 +396,8 @@ public class PrincipalLb extends javax.swing.JFrame {
                 } catch (Exception ignored) {
                 }
             }
+
+            reservasPorToken.entrySet().removeIf(entry -> entry.getValue().workerId == id);
 
             log("Worker caido detectado. Recreando Servidor #" + id + "...\n");
             PrincipalSrv workerNuevo = new PrincipalSrv(id, port, true);
@@ -374,11 +447,23 @@ public class PrincipalLb extends javax.swing.JFrame {
         private final int id;
         private final int port;
         private final PrincipalSrv worker;
+        private int reservasPendientes;
 
         private WorkerSlot(int id, int port, PrincipalSrv worker) {
             this.id = id;
             this.port = port;
             this.worker = worker;
+            this.reservasPendientes = 0;
+        }
+    }
+
+    private static class ReservaCupo {
+        private final int workerId;
+        private long expiraEn;
+
+        private ReservaCupo(int workerId, long expiraEn) {
+            this.workerId = workerId;
+            this.expiraEn = expiraEn;
         }
     }
 

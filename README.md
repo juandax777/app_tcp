@@ -25,9 +25,14 @@ Este proyecto ahora incluye:
 2. En el balanceador, pulsa `INICIAR LB`.
 3. Abre uno o varios `PrincipalCli`.
 
-## Politicas incluidas
+## Politicas de balanceo incluidas
+
+- Afinidad por cliente (sticky session): el balanceador intenta mantener al cliente en el mismo worker usando su `token`.
+- Balanceo por menor carga: si no hay afinidad valida, se asigna el worker con menos clientes activos (`getClientesActivos()`).
+- Pool minimo y maximo de workers: mantiene al menos 2 workers activos y escala hasta un maximo de 6.
+- Autoescalado por carga: cuando la carga promedio de los workers activos es `>= 3` clientes, se crea un nuevo worker.
+- Auto-recuperacion por slot: si un worker se cae o se cierra, se recrea automaticamente en su mismo `id` y puerto.
+
+## Politicas de conexion del cliente
 
 - Reintentos de cliente: maximo 5 intentos, timeout por intento y espera entre intentos.
-- Escalado basico: si la carga promedio por worker sube, crea un worker adicional.
-- Auto-recuperacion: si un worker se cae/se cierra, se recrea automaticamente.
-
